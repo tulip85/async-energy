@@ -204,19 +204,25 @@ async def async_fetch_hourly(
 
 
 def _get_session(hass: HomeAssistant) -> tuple[aiohttp.ClientSession, asyncio.Lock]:
-    """Return the shared session (own cookie jar, closed by Home Assistant)."""
+    """Return the shared session (own cookie jar, closed by Home Assistant).
+
+    Home Assistant closes the session when the config entry that created it
+    unloads (e.g. on a reload after changing options), so a cached session
+    can be closed already: create a new one in that case.
+    """
     key = f"{DOMAIN}_ekz_session"
-    if key not in hass.data:
-        hass.data[key] = (
-            async_create_clientsession(
-                hass,
-                cookie_jar=aiohttp.CookieJar(),
-                headers={"User-Agent": _USER_AGENT},
-                timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT),
-            ),
-            asyncio.Lock(),
+    session, lock = hass.data.get(key, (None, None))
+    if lock is None:
+        lock = asyncio.Lock()
+    if session is None or session.closed:
+        session = async_create_clientsession(
+            hass,
+            cookie_jar=aiohttp.CookieJar(),
+            headers={"User-Agent": _USER_AGENT},
+            timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT),
         )
-    return hass.data[key]
+    hass.data[key] = (session, lock)
+    return session, lock
 
 
 async def _async_fetch_hourly(
