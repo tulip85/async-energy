@@ -24,7 +24,7 @@ from homeassistant.helpers.selector import (
     TextSelectorType,
 )
 
-from .api import ApiError, InvalidAuth, async_fetch_hourly
+from .api import ApiError, InvalidAuth, async_fetch_hourly, normalize_totp_secret
 from .const import (
     ARCHIVE_DRIVE,
     ARCHIVE_LOCAL,
@@ -36,6 +36,7 @@ from .const import (
     CONF_LOCATION_NAME,
     CONF_PASSWORD,
     CONF_TARIFFS,
+    CONF_TOTP_SECRET,
     CONF_USERNAME,
     DOMAIN,
 )
@@ -48,11 +49,26 @@ CREDENTIALS_SCHEMA = vol.Schema(
         vol.Required(CONF_USERNAME): str,
         vol.Required(CONF_PASSWORD): str,
         vol.Required(CONF_INSTALLATION_ID): str,
+        vol.Optional(CONF_TOTP_SECRET): TextSelector(
+            TextSelectorConfig(type=TextSelectorType.PASSWORD)
+        ),
     }
 )
 STEP_USER_DATA_SCHEMA = CREDENTIALS_SCHEMA.extend(
     {vol.Required(CONF_LOCATION_NAME): str}
 )
+
+
+def clean_input(user_input: dict[str, Any]) -> dict[str, Any]:
+    """Strip the installation ID and normalise the authenticator secret.
+
+    Raises ValueError if the secret is not usable.
+    """
+    data = {**user_input, CONF_INSTALLATION_ID: user_input[CONF_INSTALLATION_ID].strip()}
+    secret = (data.pop(CONF_TOTP_SECRET, None) or "").strip()
+    if secret:
+        data[CONF_TOTP_SECRET] = normalize_totp_secret(secret)
+    return data
 
 
 async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> str | None:
@@ -64,6 +80,7 @@ async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> str | Non
             data[CONF_PASSWORD],
             data[CONF_INSTALLATION_ID],
             1,
+            totp_secret=data.get(CONF_TOTP_SECRET),
         )
     except InvalidAuth:
         return "invalid_auth"
@@ -93,16 +110,20 @@ class AsyncEnergyConfigFlow(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
 
         if user_input is not None:
-            user_input = {**user_input, CONF_INSTALLATION_ID: user_input[CONF_INSTALLATION_ID].strip()}
-            await self.async_set_unique_id(user_input[CONF_INSTALLATION_ID])
-            self._abort_if_unique_id_configured()
-
-            if error := await validate_input(self.hass, user_input):
-                errors["base"] = error
+            try:
+                data = clean_input(user_input)
+            except ValueError:
+                errors[CONF_TOTP_SECRET] = "invalid_totp_secret"
             else:
-                return self.async_create_entry(
-                    title=user_input[CONF_LOCATION_NAME], data=user_input
-                )
+                await self.async_set_unique_id(data[CONF_INSTALLATION_ID])
+                self._abort_if_unique_id_configured()
+
+                if error := await validate_input(self.hass, data):
+                    errors["base"] = error
+                else:
+                    return self.async_create_entry(
+                        title=data[CONF_LOCATION_NAME], data=data
+                    )
 
         return self.async_show_form(
             step_id="user",
@@ -126,15 +147,22 @@ class AsyncEnergyConfigFlow(ConfigFlow, domain=DOMAIN):
         entry = self._get_reauth_entry()
 
         if user_input is not None:
-            user_input = {**user_input, CONF_INSTALLATION_ID: user_input[CONF_INSTALLATION_ID].strip()}
-            if error := await validate_input(self.hass, user_input):
-                errors["base"] = error
+            try:
+                data = clean_input(user_input)
+            except ValueError:
+                errors[CONF_TOTP_SECRET] = "invalid_totp_secret"
             else:
-                return self.async_update_reload_and_abort(
-                    entry,
-                    unique_id=user_input[CONF_INSTALLATION_ID],
-                    data_updates=user_input,
-                )
+                # An empty secret field keeps the stored secret.
+                if CONF_TOTP_SECRET not in data and entry.data.get(CONF_TOTP_SECRET):
+                    data[CONF_TOTP_SECRET] = entry.data[CONF_TOTP_SECRET]
+                if error := await validate_input(self.hass, data):
+                    errors["base"] = error
+                else:
+                    return self.async_update_reload_and_abort(
+                        entry,
+                        unique_id=data[CONF_INSTALLATION_ID],
+                        data_updates=data,
+                    )
 
         suggested = user_input or {
             CONF_USERNAME: entry.data.get(CONF_USERNAME),
