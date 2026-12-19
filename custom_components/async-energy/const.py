@@ -4,6 +4,8 @@ DOMAIN = "asyncenergy"
 
 CONF_USERNAME = "username"
 CONF_PASSWORD = "password"
+# Authenticator app (TOTP) secret, for accounts with two-factor login.
+CONF_TOTP_SECRET = "totp_secret"
 CONF_INSTALLATION_ID = "installation_id"
 CONF_LOCATION_NAME = "location_name"
 

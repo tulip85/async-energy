@@ -17,7 +17,7 @@ Home Assistant custom integration that imports your **EKZ** (Elektrizitätswerk 
 ## Requirements
 
 - Home Assistant 2025.5.0 or newer.
-- A my.ekz.ch account whose login is a plain username and password. If your account needs two-factor verification, login will fail.
+- A my.ekz.ch account with a username and password. If two-factor login is on, it must use an **authenticator app**, not SMS: when you add the authenticator in my.ekz.ch, copy the setup key shown next to the QR code (or ask for it with "can't scan the code?") and enter it as *Authenticator secret* in Home Assistant. Add the same key to your phone's authenticator app too, so you can still log in yourself. The Home Assistant host's clock must be correct, because the codes depend on the time.
 - The **installation ID** of your meter, see [Finding the installation ID](#finding-the-installation-id).
 
 ## Installation
@@ -121,7 +121,7 @@ Notes:
 
 | Symptom | Cause / fix |
 |---|---|
-| *Re-authentication* notification | EKZ rejected the login (changed password, or an unexpected extra verification step). Enter the login again. |
+| *Re-authentication* notification | EKZ rejected the login: changed password, EKZ now asks for an authenticator code but no secret is stored, or the authenticator code was rejected (wrong secret, or the host clock is off). Enter the login, and the authenticator secret if you use one, again. SMS verification is not supported. |
 | *No tariff for some days* under Repairs | No tariff period covers those days. Add it under *Configure → Tariffs*, then run the backfill action. |
 | Newest data is a day old | Expected: EKZ publishes meter data for whole days. |
 | Warnings *Skipping <date>* in the log | EKZ returned nothing or something unexpected for that day. It is retried on the next run (every 6 hours) while the day is inside the 8-day window. |

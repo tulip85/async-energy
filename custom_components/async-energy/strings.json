@@ -7,10 +7,12 @@
           "username": "[%key:common::config_flow::data::username%]",
           "password": "[%key:common::config_flow::data::password%]",
           "installation_id": "Installation ID",
-          "location_name": "Location name"
+          "location_name": "Location name",
+          "totp_secret": "Authenticator secret"
         },
         "data_description": {
-          "installation_id": "The installationId used in the my.ekz.ch consumption API (visible in the browser's network tab)."
+          "installation_id": "The installationId used in the my.ekz.ch consumption API (visible in the browser's network tab).",
+          "totp_secret": "Only if your EKZ login uses an authenticator app: the setup key shown next to the QR code when you add the authenticator in my.ekz.ch (or the otpauth:// link inside the QR code). Home Assistant then creates the codes itself."
         }
       },
       "reauth_confirm": {
@@ -18,14 +20,19 @@
         "data": {
           "username": "[%key:common::config_flow::data::username%]",
           "password": "[%key:common::config_flow::data::password%]",
-          "installation_id": "Installation ID"
+          "installation_id": "Installation ID",
+          "totp_secret": "Authenticator secret"
+        },
+        "data_description": {
+          "totp_secret": "Only if your EKZ login uses an authenticator app. Leave empty to keep the stored secret."
         }
       }
     },
     "error": {
       "cannot_connect": "[%key:common::config_flow::error::cannot_connect%]",
       "invalid_auth": "[%key:common::config_flow::error::invalid_auth%]",
-      "unknown": "[%key:common::config_flow::error::unknown%]"
+      "unknown": "[%key:common::config_flow::error::unknown%]",
+      "invalid_totp_secret": "Not a valid authenticator secret"
     },
     "abort": {
       "already_configured": "[%key:common::config_flow::abort::already_configured_device%]",

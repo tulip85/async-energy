@@ -1,18 +1,26 @@
 """Browserless client for the my.ekz.ch portal.
 
 Logs in through the portal's Keycloak form with plain HTTP (no JavaScript is
-needed), then reads the consumption JSON.
+needed), answers the authenticator app (TOTP) step if the account has one,
+then reads the consumption JSON.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import asyncio
+import base64
+import hashlib
+import hmac
 from collections.abc import Awaitable, Callable
 from datetime import date, datetime, timedelta
 from html.parser import HTMLParser
 import json
 import logging
+import re
+import struct
+import time
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 import aiohttp
 from yarl import URL
@@ -47,7 +55,40 @@ class ApiError(Exception):
 
 
 class InvalidAuth(ApiError):
-    """The portal rejected the username / password."""
+    """The portal rejected the login (password or authenticator code)."""
+
+
+_TOTP_PERIOD = 30
+_TOTP_DIGITS = 6
+# Field names Keycloak uses for the one-time code (newer, older versions).
+_OTP_FIELDS = ("otp", "totp")
+
+
+def normalize_totp_secret(secret: str) -> str:
+    """Return the base32 secret from a setup key or otpauth:// URI.
+
+    Raises ValueError if it is not a usable secret.
+    """
+    secret = secret.strip()
+    if secret.lower().startswith("otpauth://"):
+        values = parse_qs(urlsplit(secret).query).get("secret")
+        if not values:
+            raise ValueError("otpauth URI without a secret")
+        secret = values[0]
+    secret = re.sub(r"[\s-]", "", secret).upper().rstrip("=")
+    if not secret:
+        raise ValueError("empty secret")
+    base64.b32decode(secret + "=" * (-len(secret) % 8))  # raises binascii.Error (a ValueError)
+    return secret
+
+
+def totp_code(secret: str, step: int) -> str:
+    """RFC 6238 code (SHA-1, 6 digits) for one 30 second time step."""
+    key = base64.b32decode(secret + "=" * (-len(secret) % 8))
+    digest = hmac.new(key, struct.pack(">Q", step), hashlib.sha1).digest()
+    offset = digest[-1] & 0x0F
+    value = struct.unpack(">I", digest[offset : offset + 4])[0] & 0x7FFFFFFF
+    return str(value % 10**_TOTP_DIGITS).zfill(_TOTP_DIGITS)
 
 
 @dataclass(frozen=True)
@@ -102,10 +143,22 @@ def _find_login_form(html: str) -> dict[str, Any] | None:
     return None
 
 
+def _find_otp_form(html: str) -> tuple[dict[str, Any], str] | None:
+    """Return (form, name of the code field) of an authenticator code page."""
+    parser = _LoginFormParser()
+    parser.feed(html)
+    for form in parser.forms:
+        for name in _OTP_FIELDS:
+            if name in form["fields"]:
+                return form, name
+    return None
+
+
 async def _async_login(
-    session: aiohttp.ClientSession, username: str, password: str
+    shared: _Shared, username: str, password: str, totp_secret: str | None
 ) -> None:
     """Log in; the session's cookie jar then carries the portal session."""
+    session = shared.session
     async with session.get(LOGIN_URL) as response:
         response.raise_for_status()
         html = await response.text()
@@ -120,12 +173,47 @@ async def _async_login(
         html = await response.text()
         final_url = response.url
 
+    if final_url.host != PORTAL_HOST and (otp := _find_otp_form(html)):
+        if not totp_secret:
+            raise InvalidAuth(
+                "EKZ asks for an authenticator code: add the authenticator secret"
+            )
+        form, field_name = otp
+        if not form["action"]:
+            raise ApiError("Authenticator page has no form; the portal may have changed")
+        code = await _async_next_totp(shared, totp_secret)
+        data = {**form["fields"], field_name: code}
+        async with session.post(
+            final_url.join(URL(form["action"])), data=data
+        ) as response:
+            html = await response.text()
+            final_url = response.url
+        if final_url.host != PORTAL_HOST and _find_otp_form(html):
+            raise InvalidAuth(
+                "Authenticator code rejected: check the secret and the clock of the Home Assistant host"
+            )
+
     if final_url.host != PORTAL_HOST:
         if _find_login_form(html) is not None:
             raise InvalidAuth("Username or password rejected")
         raise ApiError(
-            "Login did not return to the portal (extra verification required?)"
+            "Login did not return to the portal (unsupported verification step, e.g. SMS?)"
         )
+
+
+async def _async_next_totp(shared: _Shared, secret: str) -> str:
+    """Return a code for a time step not used before.
+
+    Keycloak can refuse a code that was already used, and logins can follow
+    each other within 30 seconds (setup right after the config flow): wait for
+    the next step in that case.
+    """
+    step = int(time.time()) // _TOTP_PERIOD
+    if step <= shared.last_totp_step:
+        step = shared.last_totp_step + 1
+        await asyncio.sleep(max(0.0, step * _TOTP_PERIOD - time.time()) + 1)
+    shared.last_totp_step = step
+    return totp_code(secret, step)
 
 
 async def _async_get_day(
@@ -187,49 +275,74 @@ async def async_fetch_hourly(
     days: int,
     archive: ArchiveFn | None = None,
     schedule: TariffSchedule = DEFAULT_SCHEDULE,
+    totp_secret: str | None = None,
 ) -> FetchResult:
     """Log in and return hourly readings for the `days` days ending yesterday.
+
+    `totp_secret` is the authenticator app secret, needed if the account has
+    two-factor login with an authenticator app.
 
     If `archive` is given it receives the raw responses (15 minute and daily).
     Days that no tariff period covers are skipped and reported in the result.
     Raises InvalidAuth for bad credentials and ApiError for anything else.
     """
-    session, lock = _get_session(hass)
+    shared = _get_shared(hass)
     # One run at a time: the session's cookie jar holds the portal login.
-    async with lock:
-        session.cookie_jar.clear()
+    async with shared.lock:
+        shared.session.cookie_jar.clear()
         return await _async_fetch_hourly(
-            hass, session, username, password, installation_id, days, archive, schedule
+            hass,
+            shared,
+            username,
+            password,
+            totp_secret,
+            installation_id,
+            days,
+            archive,
+            schedule,
         )
 
 
-def _get_session(hass: HomeAssistant) -> tuple[aiohttp.ClientSession, asyncio.Lock]:
-    """Return the shared session (own cookie jar, closed by Home Assistant).
+@dataclass
+class _Shared:
+    """State shared by all runs of one Home Assistant instance."""
+
+    session: aiohttp.ClientSession
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    last_totp_step: int = 0
+
+
+def _new_session(hass: HomeAssistant) -> aiohttp.ClientSession:
+    return async_create_clientsession(
+        hass,
+        cookie_jar=aiohttp.CookieJar(),
+        headers={"User-Agent": _USER_AGENT},
+        timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT),
+    )
+
+
+def _get_shared(hass: HomeAssistant) -> _Shared:
+    """Return the shared state (session with own cookie jar, closed by Home Assistant).
 
     Home Assistant closes the session when the config entry that created it
     unloads (e.g. on a reload after changing options), so a cached session
     can be closed already: create a new one in that case.
     """
     key = f"{DOMAIN}_ekz_session"
-    session, lock = hass.data.get(key, (None, None))
-    if lock is None:
-        lock = asyncio.Lock()
-    if session is None or session.closed:
-        session = async_create_clientsession(
-            hass,
-            cookie_jar=aiohttp.CookieJar(),
-            headers={"User-Agent": _USER_AGENT},
-            timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT),
-        )
-    hass.data[key] = (session, lock)
-    return session, lock
+    shared: _Shared | None = hass.data.get(key)
+    if shared is None:
+        shared = hass.data[key] = _Shared(_new_session(hass))
+    elif shared.session.closed:
+        shared.session = _new_session(hass)
+    return shared
 
 
 async def _async_fetch_hourly(
     hass: HomeAssistant,
-    session: aiohttp.ClientSession,
+    shared: _Shared,
     username: str,
     password: str,
+    totp_secret: str | None,
     installation_id: str,
     days: int,
     archive: ArchiveFn | None,
@@ -238,9 +351,10 @@ async def _async_fetch_hourly(
     missing_tariff_days: list[date] = []
     readings: list[HourlyReading] = []
     failures = 0
+    session = shared.session
     today = dt_util.now(dt_util.get_time_zone(LOCAL_TIMEZONE)).date()
     try:
-        await _async_login(session, username, password)
+        await _async_login(shared, username, password, totp_secret)
 
         for offset in range(days, 0, -1):
             day = today - timedelta(days=offset)

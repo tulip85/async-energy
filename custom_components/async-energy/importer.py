@@ -22,6 +22,7 @@ from .const import (
     ISSUE_MISSING_TARIFF,
     CONF_INSTALLATION_ID,
     CONF_PASSWORD,
+    CONF_TOTP_SECRET,
     CONF_USERNAME,
     DAYS_TO_RETRIEVE,
     DOMAIN,
@@ -130,6 +131,7 @@ class StatisticsImporter:
             days,
             build_archive(self._hass, self._entry.options),
             self._schedule(),
+            data.get(CONF_TOTP_SECRET),
         )
         self._update_tariff_issue(result.missing_tariff_days)
         items = sorted(
