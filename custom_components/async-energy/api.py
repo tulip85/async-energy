@@ -197,8 +197,21 @@ async def _async_login(
         if _find_login_form(html) is not None:
             raise InvalidAuth("Username or password rejected")
         raise ApiError(
-            "Login did not return to the portal (unsupported verification step, e.g. SMS?)"
+            "Login did not return to the portal (unsupported verification step, "
+            f"e.g. SMS?). Stopped at {final_url.host}{final_url.path}, "
+            f"form fields: {_describe_forms(html)}"
         )
+
+
+def _describe_forms(html: str) -> str:
+    """Names (never values) of the form fields on a page, for error messages."""
+    parser = _LoginFormParser()
+    parser.feed(html)
+    if not parser.forms:
+        return "none"
+    return "; ".join(
+        ", ".join(sorted(form["fields"])) or "(no fields)" for form in parser.forms
+    )
 
 
 async def _async_next_totp(shared: _Shared, secret: str) -> str:
@@ -245,9 +258,19 @@ ArchiveFn = Callable[[str, str], Awaitable[None]]
 def hourly_from_detailed(
     day: date, detailed: dict[str, Any], schedule: TariffSchedule = DEFAULT_SCHEDULE
 ) -> list[HourlyReading]:
-    """Sum the 15 minute values of one day into priced hourly readings."""
+    """Sum the 15 minute values of one day into priced hourly readings.
+
+    A series that is null (EKZ has no data for the day yet, typically
+    yesterday in the morning) or values without a number are skipped: the
+    day is imported by a later run, which fetches the last days again.
+    """
     zone = dt_util.get_time_zone(LOCAL_TIMEZONE)
-    values = detailed["seriesHt"]["values"] + detailed["seriesNt"]["values"]
+    values = [
+        item
+        for key in DETAILED_KEYS
+        for item in ((detailed.get(key) or {}).get("values") or [])
+        if item and item.get("value") is not None
+    ]
 
     per_hour: dict[int, float] = {}
     for item in values:
@@ -365,6 +388,8 @@ async def _async_fetch_hourly(
                 if any(key not in detailed for key in DETAILED_KEYS):
                     raise ApiError(f"Response for {day} lacks {DETAILED_KEYS}")
                 day_readings = hourly_from_detailed(day, detailed, schedule)
+                if not day_readings:
+                    _LOGGER.debug("No data from EKZ for %s yet", day)
                 if archive is not None:
                     await archive(f"{day}-detailed.json", text)
                     daily_text, _ = await _async_get_day(
