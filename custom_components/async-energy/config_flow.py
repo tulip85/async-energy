@@ -82,9 +82,11 @@ async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> str | Non
             1,
             totp_secret=data.get(CONF_TOTP_SECRET),
         )
-    except InvalidAuth:
+    except InvalidAuth as err:
+        _LOGGER.warning("EKZ login check failed: %s", err)
         return "invalid_auth"
-    except ApiError:
+    except ApiError as err:
+        _LOGGER.warning("EKZ login check failed: %s", err)
         return "cannot_connect"
     except Exception:  # pylint: disable=broad-except
         _LOGGER.exception("Unexpected exception")
